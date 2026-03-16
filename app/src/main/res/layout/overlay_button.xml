@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ImageButton xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/overlayButton"
+    android:layout_width="64dp"
+    android:layout_height="64dp"
+    android:background="@android:drawable/btn_default"
+    android:src="@android:drawable/ic_menu_camera"
+    android:contentDescription="Overlay button"
+    android:padding="12dp" />
