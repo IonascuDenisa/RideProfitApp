@@ -87,7 +87,7 @@ object OverlayMessenger {
             }
 
             val kmView = TextView(context).apply {
-                text = String.format("%.2f lei/km", score.leiPerKm)
+                text = "${score.leiPerKm.toPlainString()} lei/km"
                 textSize = 14f
                 setTextColor(kmTextColor)
                 setBackgroundColor(kmBgColor)
@@ -96,7 +96,7 @@ object OverlayMessenger {
             }
 
             val hourView = TextView(context).apply {
-                text = String.format("%.0f lei/h", score.leiPerHour)
+                text =  "${score.leiPerHour.toPlainString()} lei/h"
                 textSize = 14f
                 setTextColor(hourTextColor)
                 setBackgroundColor(hourBgColor)

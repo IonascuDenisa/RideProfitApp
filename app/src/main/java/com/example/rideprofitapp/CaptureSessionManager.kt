@@ -15,73 +15,134 @@ import android.os.Looper
 
 object CaptureSessionManager {
 
-    private var mediaProjection: MediaProjection? = null
-    private var imageReader: ImageReader? = null
-    private var virtualDisplay: VirtualDisplay? = null
+    private var appContext: Context? = null
 
-    fun isActive(): Boolean {
-        return mediaProjection != null && imageReader != null && virtualDisplay != null
-    }
+    private var mediaProjection: MediaProjection? = null
+    private var virtualDisplay: VirtualDisplay? = null
+    private var imageReader: ImageReader? = null
+    private var projectionCallback: MediaProjection.Callback? = null
+
+    private var projectionActive = false
+
+    private var screenWidth = 0
+    private var screenHeight = 0
+    private var screenDensity = 0
+
+    fun isActive(): Boolean = projectionActive
 
     fun startSession(context: Context, resultCode: Int, data: Intent): Boolean {
-        stopSession(releaseProjection = true)
+        return try {
+            stopSession()
 
-        val projectionManager =
-            context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            appContext = context.applicationContext
 
-        val projection = projectionManager.getMediaProjection(resultCode, data) ?: return false
+            val metrics = context.resources.displayMetrics
+            screenWidth = metrics.widthPixels
+            screenHeight = metrics.heightPixels
+            screenDensity = metrics.densityDpi
 
-        projection.registerCallback(object : MediaProjection.Callback() {
-            override fun onStop() {
-                stopSession(releaseProjection = false)
+            val projectionManager =
+                context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+
+            val projection = projectionManager.getMediaProjection(resultCode, data)
+                ?: return false
+
+            mediaProjection = projection
+
+            val callback = object : MediaProjection.Callback() {
+                override fun onStop() {
+                    projectionActive = false
+                    releaseResources(stopProjection = false)
+
+                    appContext?.let {
+                        OverlayMessenger.show(it, "Sesiunea de captură s-a închis")
+                    }
+                }
             }
-        }, Handler(Looper.getMainLooper()))
 
-        val metrics = context.resources.displayMetrics
-        val width = metrics.widthPixels
-        val height = metrics.heightPixels
-        val density = metrics.densityDpi
+            projectionCallback = callback
 
-        val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3)
+            projection.registerCallback(
+                callback,
+                Handler(Looper.getMainLooper())
+            )
 
-        val display = projection.createVirtualDisplay(
-            "RideProfitPersistentCapture",
-            width,
-            height,
-            density,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            reader.surface,
-            null,
-            null
-        )
+            imageReader = ImageReader.newInstance(
+                screenWidth,
+                screenHeight,
+                PixelFormat.RGBA_8888,
+                2
+            )
 
-        mediaProjection = projection
-        imageReader = reader
-        virtualDisplay = display
+            virtualDisplay = projection.createVirtualDisplay(
+                "RideProfitCapture",
+                screenWidth,
+                screenHeight,
+                screenDensity,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                imageReader?.surface,
+                null,
+                null
+            )
 
-        return true
+            projectionActive = virtualDisplay != null && imageReader != null
+            projectionActive
+        } catch (_: Exception) {
+            projectionActive = false
+            releaseResources()
+            false
+        }
     }
 
-    fun captureBitmap(retries: Int = 5, delayMs: Long = 80L): Bitmap? {
-        repeat(retries) { attempt ->
+    fun captureBitmap(retries: Int = 5, delayMs: Long = 100): Bitmap? {
+        if (!projectionActive) return null
+
+        repeat(retries) {
             val image = imageReader?.acquireLatestImage()
             if (image != null) {
                 return try {
                     imageToBitmap(image)
+                } catch (_: Exception) {
+                    null
                 } finally {
                     image.close()
                 }
             }
 
-            if (attempt < retries - 1) {
+            try {
                 Thread.sleep(delayMs)
+            } catch (_: InterruptedException) {
+                return null
             }
         }
 
         return null
     }
 
-    fun stopSession(releaseProjection: Boolean = true) {
+    fun stopSession() {
+        projectionActive = false
+        releaseResources()
+    }
+
+    private fun imageToBitmap(image: Image): Bitmap {
+        val plane = image.planes[0]
+        val buffer = plane.buffer
+        val pixelStride = plane.pixelStride
+        val rowStride = plane.rowStride
+        val rowPadding = rowStride - pixelStride * screenWidth
+
+        val fullBitmap = Bitmap.createBitmap(
+            screenWidth + rowPadding / pixelStride,
+            screenHeight,
+            Bitmap.Config.ARGB_8888
+        )
+
+        fullBitmap.copyPixelsFromBuffer(buffer)
+
+        return Bitmap.createBitmap(fullBitmap, 0, 0, screenWidth, screenHeight)
+    }
+
+    private fun releaseResources(stopProjection: Boolean = true) {
         try {
             virtualDisplay?.release()
         } catch (_: Exception) {
@@ -94,29 +155,21 @@ object CaptureSessionManager {
         }
         imageReader = null
 
-        if (releaseProjection) {
+        if (stopProjection) {
+            try {
+                projectionCallback?.let { callback ->
+                    mediaProjection?.unregisterCallback(callback)
+                }
+            } catch (_: Exception) {
+            }
+
             try {
                 mediaProjection?.stop()
             } catch (_: Exception) {
             }
         }
+
+        projectionCallback = null
         mediaProjection = null
-    }
-
-    private fun imageToBitmap(image: Image): Bitmap? {
-        val plane = image.planes.firstOrNull() ?: return null
-        val buffer = plane.buffer
-        val pixelStride = plane.pixelStride
-        val rowStride = plane.rowStride
-        val rowPadding = rowStride - pixelStride * image.width
-
-        val bitmap = Bitmap.createBitmap(
-            image.width + rowPadding / pixelStride,
-            image.height,
-            Bitmap.Config.ARGB_8888
-        )
-        bitmap.copyPixelsFromBuffer(buffer)
-
-        return Bitmap.createBitmap(bitmap, 0, 0, image.width, image.height)
     }
 }

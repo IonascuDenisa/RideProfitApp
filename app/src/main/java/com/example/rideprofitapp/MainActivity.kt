@@ -16,8 +16,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
@@ -36,6 +34,24 @@ import android.content.Intent
 import android.provider.Settings
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.ui.graphics.Color
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.text.TextRange
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalFocusManager
+import java.math.BigDecimal
+import java.math.RoundingMode
+
+
 
 class MainActivity : ComponentActivity() {
 
@@ -44,6 +60,9 @@ class MainActivity : ComponentActivity() {
     private var parsedRideData by mutableStateOf<RideData?>(null)
     private var rideEvaluation by mutableStateOf<RideEvaluation?>(null)
     private var statusText by mutableStateOf("Pornește butonul și apoi sesiunea")
+
+    private var thresholds by mutableStateOf(RideThresholds())
+    private var rideScore by mutableStateOf<RideScore?>(null)
 
     /*
     private var eventLogLines by mutableStateOf<List<String>>(emptyList())
@@ -64,6 +83,8 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
+        thresholds = ThresholdsRepository.load(this)
+
         handleIncomingShare(intent)
 
         setContent {
@@ -76,6 +97,12 @@ class MainActivity : ComponentActivity() {
                         parsedRideData = parsedRideData,
                         rideEvaluation = rideEvaluation,
                         statusText = statusText,
+                        thresholds = thresholds,
+                        onThresholdsChanged = { newThresholds ->
+                            thresholds = newThresholds
+                            ThresholdsRepository.save(this, newThresholds)
+                            rideScore = parsedRideData?.let { RideProfitCalculator.evaluate(it, newThresholds) }
+                        },
 
                         /*
                         eventLogLines = eventLogLines,
@@ -192,6 +219,7 @@ class MainActivity : ComponentActivity() {
                 extractedText = visionText.text
                 parsedRideData = parseRideData(visionText.text)
                 rideEvaluation = parsedRideData?.let { evaluateRide(it) }
+                rideScore = parsedRideData?.let { RideProfitCalculator.evaluate(it, thresholds) }
                 statusText = "OCR finalizat"
                 recognizer.close()
             }
@@ -273,20 +301,30 @@ class MainActivity : ComponentActivity() {
 }
 
 data class RideData(
-    val fareRon: Double?,
+    val fareRon: BigDecimal?,
     val pickupMinutes: Int?,
-    val pickupKm: Double?,
+    val pickupKm: BigDecimal?,
     val tripMinutes: Int?,
-    val tripKm: Double?
+    val tripKm: BigDecimal?
 )
 
 data class RideEvaluation(
-    val totalKm: Double,
+    val totalKm: BigDecimal,
     val totalMinutes: Int,
-    val leiPerKm: Double,
-    val leiPerHour: Double,
+    val leiPerKm: BigDecimal,
+    val leiPerHour: BigDecimal,
     val decision: String
 )
+
+fun parseDecimal(value: String?): BigDecimal? {
+    if (value == null) return null
+
+    return try {
+        BigDecimal(value.replace(",", ".")).setScale(2, RoundingMode.HALF_UP)
+    } catch (_: Exception) {
+        null
+    }
+}
 
 fun parseRideData(text: String): RideData {
     val normalized = text
@@ -308,7 +346,7 @@ fun parseRideData(text: String): RideData {
 
     val fare = fareRegex.find(normalized)
         ?.groupValues?.getOrNull(1)
-        ?.toDoubleOrNull()
+        ?.let { parseDecimal(it) }
 
     val pickupMatch = pickupRegex.find(normalized)
     val pickupMinutes = pickupMatch?.groupValues?.getOrNull(1)
@@ -317,7 +355,7 @@ fun parseRideData(text: String): RideData {
 
     val pickupKm = pickupMatch?.groupValues?.getOrNull(2)
         ?.let { cleanOcrNumber(it) }
-        ?.toDoubleOrNull()
+        ?.let { parseDecimal(it) }
 
     val tripMatch = tripRegex.find(normalized)
     val tripMinutes = tripMatch?.groupValues?.getOrNull(1)
@@ -326,7 +364,7 @@ fun parseRideData(text: String): RideData {
 
     val tripKm = tripMatch?.groupValues?.getOrNull(2)
         ?.let { cleanOcrNumber(it) }
-        ?.toDoubleOrNull()
+        ?.let { parseDecimal(it) }
 
     return RideData(
         fareRon = fare,
@@ -355,18 +393,26 @@ fun evaluateRide(rideData: RideData): RideEvaluation? {
     val tripMinutes = rideData.tripMinutes ?: return null
     val tripKm = rideData.tripKm ?: return null
 
-    val totalKm = pickupKm + tripKm
+    val totalKm = pickupKm.add(tripKm)
     val totalMinutes = pickupMinutes + tripMinutes
 
-    if (totalKm <= 0 || totalMinutes <= 0) return null
+    if (totalKm.compareTo(BigDecimal.ZERO) <= 0 || totalMinutes <= 0) return null
 
-    val leiPerKm = fare / totalKm
-    val leiPerHour = fare / (totalMinutes / 60.0)
+    val totalMinutesBd = BigDecimal(totalMinutes.toString())
+    val hours = totalMinutesBd.divide(BigDecimal("60"), 2, RoundingMode.HALF_UP)
 
-    val minLeiPerKm = 3.5
-    val minLeiPerHour = 50.0
+    if (hours.compareTo(BigDecimal.ZERO) <= 0) return null
 
-    val decision = if (leiPerKm >= minLeiPerKm && leiPerHour >= minLeiPerHour) {
+    val leiPerKm = fare.divide(totalKm, 2, RoundingMode.HALF_UP)
+    val leiPerHour = fare.divide(hours, 2, RoundingMode.HALF_UP)
+
+    val minLeiPerKm = BigDecimal("3.50")
+    val minLeiPerHour = BigDecimal("50.00")
+
+    val decision = if (
+        leiPerKm.compareTo(minLeiPerKm) >= 0 &&
+        leiPerHour.compareTo(minLeiPerHour) >= 0
+    ) {
         "DA"
     } else {
         "NU"
@@ -381,8 +427,35 @@ fun evaluateRide(rideData: RideData): RideEvaluation? {
     )
 }
 
-fun formatDouble(value: Double): String {
-    return String.format("%.2f", value)
+fun formatDecimal(value: BigDecimal): String {
+    return value.toPlainString()
+}
+
+fun applyThresholdValue(
+    textFieldValue: TextFieldValue,
+    currentThresholds: RideThresholds,
+    currentValue: BigDecimal,
+    update: (RideThresholds, BigDecimal) -> RideThresholds,
+    onThresholdsChanged: (RideThresholds) -> Unit,
+    onResetText: (TextFieldValue) -> Unit
+) {
+    val parsedValue = try {
+        BigDecimal(textFieldValue.text.replace(",", "."))
+            .setScale(2, RoundingMode.HALF_UP)
+    } catch (_: Exception) {
+        null
+    }
+
+    if (parsedValue != null && parsedValue.compareTo(BigDecimal.ZERO) > 0) {
+        onThresholdsChanged(update(currentThresholds, parsedValue))
+    } else {
+        onResetText(
+            TextFieldValue(
+                text = currentValue.toPlainString(),
+                selection = TextRange(currentValue.toPlainString().length)
+            )
+        )
+    }
 }
 
 @androidx.compose.runtime.Composable
@@ -393,6 +466,8 @@ fun MainScreen(
     parsedRideData: RideData?,
     rideEvaluation: RideEvaluation?,
     statusText: String,
+    thresholds: RideThresholds,
+    onThresholdsChanged: (RideThresholds) -> Unit,
 
     /*
     eventLogLines: List<String>,
@@ -419,190 +494,285 @@ fun MainScreen(
     onShareLogs: () -> Unit
     */
 ) {
-    Column(
+    val focusManager = LocalFocusManager.current
+
+    var leiPerHourGoodText by rememberSaveable(stateSaver = TextFieldValue.Saver) {
+        mutableStateOf(TextFieldValue(thresholds.leiPerHourGood.toPlainString()))
+    }
+
+    var leiPerHourMediumText by rememberSaveable(stateSaver = TextFieldValue.Saver) {
+        mutableStateOf(TextFieldValue(thresholds.leiPerHourMedium.toPlainString()))
+    }
+
+    var leiPerKmGoodText by rememberSaveable(stateSaver = TextFieldValue.Saver) {
+        mutableStateOf(TextFieldValue(thresholds.leiPerKmGood.toPlainString()))
+    }
+
+    var leiPerKmMediumText by rememberSaveable(stateSaver = TextFieldValue.Saver) {
+        mutableStateOf(TextFieldValue(thresholds.leiPerKmMedium.toPlainString()))
+    }
+
+    LaunchedEffect(thresholds) {
+        leiPerHourGoodText = TextFieldValue(
+            text = thresholds.leiPerHourGood.toPlainString(),
+            selection = TextRange(thresholds.leiPerHourGood.toPlainString().length)
+        )
+        leiPerHourMediumText = TextFieldValue(
+            text = thresholds.leiPerHourMedium.toPlainString(),
+            selection = TextRange(thresholds.leiPerHourMedium.toPlainString().length)
+        )
+        leiPerKmGoodText = TextFieldValue(
+            text = thresholds.leiPerKmGood.toPlainString(),
+            selection = TextRange(thresholds.leiPerKmGood.toPlainString().length)
+        )
+        leiPerKmMediumText = TextFieldValue(
+            text = thresholds.leiPerKmMedium.toPlainString(),
+            selection = TextRange(thresholds.leiPerKmMedium.toPlainString().length)
+        )
+    }
+
+    LazyColumn(
         modifier = Modifier
             .fillMaxSize()
             .padding(innerPadding)
-            .padding(16.dp)
-            .verticalScroll(rememberScrollState()),
+            .consumeWindowInsets(innerPadding)
+            .imePadding(),
+        contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text(
-            text = "Ride Profit App",
-            style = MaterialTheme.typography.headlineSmall
-        )
-
-//        Button(
-//            onClick = onPickImage,
-//            modifier = Modifier.fillMaxWidth()
-//        ) {
-//            Text("Alege imagine din galerie")
-//        }
-
-//        Button(
-//            onClick = onRequestOverlayPermission,
-//            modifier = Modifier.fillMaxWidth()
-//        ) {
-//            Text("Acordă permisiune overlay")
-//        }
-
-
-
-        Button(
-            onClick = onStartOverlay,
-            modifier = Modifier.fillMaxWidth(),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = Color(0xFF407A42) // verde
+        item {
+            Text(
+                text = "Ride Profit App",
+                style = MaterialTheme.typography.headlineSmall
             )
-        ) {
-            Text("1. Pornește buton")
         }
 
-        Button(
-            onClick = onStopOverlay,
-            modifier = Modifier.fillMaxWidth(),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = Color(0xFF6E0E0E) //rosu
-            )
-        ) {
-            Text("Oprește buton")
+        item {
+            Button(
+                onClick = onRequestOverlayPermission,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Acordă permisiune overlay")
+            }
         }
 
-        Button(
-            onClick = onStartCaptureSession,
-            modifier = Modifier.fillMaxWidth(),
-            colors = ButtonDefaults.buttonColors(
-            containerColor = Color(0xFF407A42) // verde
-            )
-        ) {
-            Text("2. Pornește sesiunea")
-        }
-
-        Button(
-            onClick = onStopCaptureSession,
-            modifier = Modifier.fillMaxWidth(),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = Color(0xFF6E0E0E) //rosu
-            )
-        ) {
-            Text("Oprește sesiunea")
-        }
-
-        /*
-        Button(
-            onClick = onRefreshLogs,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text("Încarcă logurile Uber")
-        }
-
-        Button(
-            onClick = onClearLogs,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text("Șterge logurile Uber")
-        }
-
-        Button(
-            onClick = onCopyLogs,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text("Copiază logurile")
-        }
-
-        Button(
-            onClick = onShareLogs,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text("Trimite logurile")
-        }
-
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(16.dp)) {
-                Text(
-                    text = "Loguri Uber Driver",
-                    style = MaterialTheme.typography.titleMedium
+        item {
+            Button(
+                onClick = onStartOverlay,
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Color(0xFF407A42)
                 )
+            ) {
+                Text("1. Pornește buton")
+            }
+        }
 
-                Text(
-                    text = serviceStatusText,
-                    modifier = Modifier.padding(top = 8.dp, bottom = 8.dp)
+        item {
+            Button(
+                onClick = onStopOverlay,
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Color(0xFF6E0E0E)
                 )
+            ) {
+                Text("Oprește buton")
+            }
+        }
 
-                if (eventLogLines.isEmpty()) {
-                    Text("Nu există evenimente încă.")
-                } else {
-                    LazyColumn(
-                        modifier = Modifier.height(220.dp)
-                    ) {
-                        items(eventLogLines) { line ->
-                            Text(
-                                text = line,
-                                modifier = Modifier.padding(bottom = 6.dp)
-                            )
-                        }
-                    }
+        item {
+            Button(
+                onClick = onStartCaptureSession,
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Color(0xFF407A42)
+                )
+            ) {
+                Text("2. Pornește sesiunea")
+            }
+        }
+
+        item {
+            Button(
+                onClick = onStopCaptureSession,
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Color(0xFF6E0E0E)
+                )
+            ) {
+                Text("Oprește sesiunea")
+            }
+        }
+
+        item {
+            Text(text = statusText)
+        }
+
+        if (bitmap != null) {
+            item {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Image(
+                        bitmap = bitmap.asImageBitmap(),
+                        contentDescription = "Selected screenshot",
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(500.dp)
+                    )
                 }
             }
         }
-        */
 
-        Text(text = statusText)
-
-        bitmap?.let {
+        item {
             Card(modifier = Modifier.fillMaxWidth()) {
-                Image(
-                    bitmap = it.asImageBitmap(),
-                    contentDescription = "Selected screenshot",
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(500.dp)
-                )
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text(
+                        text = "Praguri personalizabile",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+
+                    OutlinedTextField(
+                        value = leiPerHourGoodText,
+                        onValueChange = {
+                            leiPerHourGoodText = it
+                        },
+                        label = { Text("Prag Lei/h Cursă Profitabilă") },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 8.dp)
+                            .onFocusChanged { focusState ->
+                                if (focusState.isFocused) {
+                                    leiPerHourGoodText = leiPerHourGoodText.copy(
+                                        selection = TextRange(0, leiPerHourGoodText.text.length)
+                                    )
+                                } else {
+                                    applyThresholdValue(
+                                        textFieldValue = leiPerHourGoodText,
+                                        currentThresholds = thresholds,
+                                        currentValue = thresholds.leiPerHourGood,
+                                        update = { old, newValue -> old.copy(leiPerHourGood = newValue) },
+                                        onThresholdsChanged = onThresholdsChanged,
+                                        onResetText = { leiPerHourGoodText = it }
+                                    )
+                                }
+                            },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Decimal,
+                            imeAction = ImeAction.Next
+                        )
+                    )
+
+                    OutlinedTextField(
+                        value = leiPerHourMediumText,
+                        onValueChange = {
+                            leiPerHourMediumText = it
+                        },
+                        label = { Text("Lei/h cât să nu murim de foame") },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 8.dp)
+                            .onFocusChanged { focusState ->
+                                if (focusState.isFocused) {
+                                    leiPerHourMediumText = leiPerHourMediumText.copy(
+                                        selection = TextRange(0, leiPerHourMediumText.text.length)
+                                    )
+                                } else {
+                                    applyThresholdValue(
+                                        textFieldValue = leiPerHourMediumText,
+                                        currentThresholds = thresholds,
+                                        currentValue = thresholds.leiPerHourMedium,
+                                        update = { old, newValue -> old.copy(leiPerHourMedium = newValue) },
+                                        onThresholdsChanged = onThresholdsChanged,
+                                        onResetText = { leiPerHourMediumText = it }
+                                    )
+                                }
+                            },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Decimal,
+                            imeAction = ImeAction.Next
+                        )
+                    )
+
+                    OutlinedTextField(
+                        value = leiPerKmGoodText,
+                        onValueChange = {
+                            leiPerKmGoodText = it
+                        },
+                        label = { Text("Prag Lei/km Cursă Profitabilă") },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 8.dp)
+                            .onFocusChanged { focusState ->
+                                if (focusState.isFocused) {
+                                    leiPerKmGoodText = leiPerKmGoodText.copy(
+                                        selection = TextRange(0, leiPerKmGoodText.text.length)
+                                    )
+                                } else {
+                                    applyThresholdValue(
+                                        textFieldValue = leiPerKmGoodText,
+                                        currentThresholds = thresholds,
+                                        currentValue = thresholds.leiPerKmGood,
+                                        update = { old, newValue -> old.copy(leiPerKmGood = newValue) },
+                                        onThresholdsChanged = onThresholdsChanged,
+                                        onResetText = { leiPerKmGoodText = it }
+                                    )
+                                }
+                            },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Decimal,
+                            imeAction = ImeAction.Next
+                        )
+                    )
+
+                    OutlinedTextField(
+                        value = leiPerKmMediumText,
+                        onValueChange = {
+                            leiPerKmMediumText = it
+                        },
+                        label = { Text("Lei/km cât să nu murim de foame") },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 8.dp)
+                            .onFocusChanged { focusState ->
+                                if (focusState.isFocused) {
+                                    leiPerKmMediumText = leiPerKmMediumText.copy(
+                                        selection = TextRange(0, leiPerKmMediumText.text.length)
+                                    )
+                                } else {
+                                    applyThresholdValue(
+                                        textFieldValue = leiPerKmMediumText,
+                                        currentThresholds = thresholds,
+                                        currentValue = thresholds.leiPerKmMedium,
+                                        update = { old, newValue -> old.copy(leiPerKmMedium = newValue) },
+                                        onThresholdsChanged = onThresholdsChanged,
+                                        onResetText = { leiPerKmMediumText = it }
+                                    )
+                                }
+                            },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Decimal,
+                            imeAction = ImeAction.Done
+                        ),
+                        keyboardActions = KeyboardActions(
+                            onDone = {
+                                applyThresholdValue(
+                                    textFieldValue = leiPerKmMediumText,
+                                    currentThresholds = thresholds,
+                                    currentValue = thresholds.leiPerKmMedium,
+                                    update = { old, newValue -> old.copy(leiPerKmMedium = newValue) },
+                                    onThresholdsChanged = onThresholdsChanged,
+                                    onResetText = { leiPerKmMediumText = it }
+                                )
+                                focusManager.clearFocus()
+                            }
+                        )
+                    )
+                }
             }
         }
-
-//        Card(modifier = Modifier.fillMaxWidth()) {
-//            Column(modifier = Modifier.padding(16.dp)) {
-//                Text(
-//                    text = "Date extrase",
-//                    style = MaterialTheme.typography.titleMedium
-//                )
-//
-//                Text("Sumă: ${parsedRideData?.fareRon ?: "-"} RON")
-//                Text("Până la client: ${parsedRideData?.pickupMinutes ?: "-"} min")
-//                Text("Până la client: ${parsedRideData?.pickupKm ?: "-"} km")
-//                Text("Cursă: ${parsedRideData?.tripMinutes ?: "-"} min")
-//                Text("Cursă: ${parsedRideData?.tripKm ?: "-"} km")
-//            }
-//        }
-
-//        Card(modifier = Modifier.fillMaxWidth()) {
-//            Column(modifier = Modifier.padding(16.dp)) {
-//                Text(
-//                    text = "Evaluare cursă",
-//                    style = MaterialTheme.typography.titleMedium
-//                )
-//
-//                if (rideEvaluation == null) {
-//                    Text("Nu s-a putut calcula verdictul.")
-//                } else {
-//                    Text("Verdict: ${rideEvaluation.decision}")
-//                    Text("Total km: ${formatDouble(rideEvaluation.totalKm)}")
-//                    Text("Total minute: ${rideEvaluation.totalMinutes}")
-//                    Text("Lei/km: ${formatDouble(rideEvaluation.leiPerKm)}")
-//                    Text("Lei/oră: ${formatDouble(rideEvaluation.leiPerHour)}")
-//                }
-//            }
-//        }
-//
-//        Card(modifier = Modifier.fillMaxWidth()) {
-//            Column(modifier = Modifier.padding(16.dp)) {
-//                Text(
-//                    text = "Text OCR brut",
-//                    style = MaterialTheme.typography.titleMedium
-//                )
-//                Text(extractedText.ifBlank { "-" })
-//            }
-//        }
     }
+
 }
