@@ -10,18 +10,27 @@ import android.graphics.Bitmap
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import com.example.rideprofitapp.api.ApiClient
+import com.example.rideprofitapp.api.EstimateRequest
+import com.example.rideprofitapp.api.RideApi
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class ScreenCaptureService : Service() {
 
     companion object {
         private const val CHANNEL_ID = "ride_profit_capture"
         private const val NOTIFICATION_ID = 101
+        private const val TAG = "RideProfit"
 
         const val ACTION_START_SESSION = "start_session"
         const val ACTION_STOP_SESSION = "stop_session"
@@ -55,6 +64,7 @@ class ScreenCaptureService : Service() {
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
+
     @Volatile
     private var isCaptureInProgress = false
 
@@ -125,7 +135,7 @@ class ScreenCaptureService : Service() {
                         isCaptureInProgress = false
                         OverlayMessenger.show(this, "Captură eșuată")
                     } else {
-                        runOcrAndEvaluate(bitmap)
+                        runOcrAndAnalyze(bitmap)
                     }
                 }
             } catch (_: Exception) {
@@ -137,30 +147,186 @@ class ScreenCaptureService : Service() {
         }.start()
     }
 
-    private fun runOcrAndEvaluate(bitmap: Bitmap) {
-        val image = InputImage.fromBitmap(bitmap, 0)
+    private fun cropUberCardArea(bitmap: Bitmap): Bitmap {
+        val width = bitmap.width
+        val height = bitmap.height
+
+        val top = (height * 0.30f).toInt()
+        val croppedHeight = height - top
+
+        return Bitmap.createBitmap(
+            bitmap,
+            0,
+            top,
+            width,
+            croppedHeight
+        )
+    }
+
+    private fun cropBoltCardArea(bitmap: Bitmap): Bitmap {
+        val width = bitmap.width
+        val height = bitmap.height
+
+        val top = (height * 0.45f).toInt()
+        val croppedHeight = height - top
+
+        return Bitmap.createBitmap(
+            bitmap,
+            0,
+            top,
+            width,
+            croppedHeight
+        )
+    }
+    private fun runOcrAndAnalyze(bitmap: Bitmap) {
         val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+        val fullImage = InputImage.fromBitmap(bitmap, 0)
 
-        recognizer.process(image)
-            .addOnSuccessListener { visionText ->
-                val rideData = parseRideData(visionText.text)
-                val thresholds = ThresholdsRepository.load(this)
-                val score = RideProfitCalculator.evaluate(rideData, thresholds)
+        recognizer.process(fullImage)
+            .addOnSuccessListener { fullVisionText ->
+                val fullText = fullVisionText.text
 
-                if (score == null) {
-                    OverlayMessenger.show(this, "Date incomplete")
-                } else {
-                    OverlayMessenger.showRideScore(this, score, 8000)
+                if (fullText.isBlank()) {
+                    OverlayMessenger.show(this, "OCR gol")
+                    isCaptureInProgress = false
+                    recognizer.close()
+                    return@addOnSuccessListener
                 }
 
-                isCaptureInProgress = false
-                recognizer.close()
+                val provider = detectRideProvider(fullText)
+
+                val croppedBitmap = when (provider) {
+                    RideProvider.BOLT -> cropBoltCardArea(bitmap)
+                    RideProvider.UBER -> cropUberCardArea(bitmap)
+                    RideProvider.UNKNOWN -> bitmap
+                }
+
+                val croppedImage = InputImage.fromBitmap(croppedBitmap, 0)
+
+                recognizer.process(croppedImage)
+                    .addOnSuccessListener { croppedVisionText ->
+                        val rawText = croppedVisionText.text
+
+                        if (rawText.isBlank()) {
+                            OverlayMessenger.show(this, "OCR gol după crop")
+                            isCaptureInProgress = false
+                            recognizer.close()
+                            return@addOnSuccessListener
+                        }
+
+                        when (provider) {
+                            RideProvider.BOLT -> handleBoltOffer(rawText)
+                            RideProvider.UBER -> handleUberOffer(rawText)
+                            RideProvider.UNKNOWN -> {
+                                OverlayMessenger.show(this, "Provider necunoscut")
+                                isCaptureInProgress = false
+                            }
+                        }
+
+                        recognizer.close()
+                    }
+                    .addOnFailureListener {
+                        isCaptureInProgress = false
+                        OverlayMessenger.show(this, "OCR eroare după crop")
+                        recognizer.close()
+                    }
             }
             .addOnFailureListener {
                 isCaptureInProgress = false
                 OverlayMessenger.show(this, "OCR eroare")
                 recognizer.close()
             }
+    }
+    private fun handleBoltOffer(rawText: String) {
+        val boltOffer = parseBoltRideOffer(rawText)
+
+        if (
+            boltOffer.fareLei == null ||
+            boltOffer.pickupMinutes == null ||
+            boltOffer.pickupKm == null ||
+            boltOffer.pickupAddress.isNullOrBlank() ||
+            boltOffer.destinationAddress.isNullOrBlank()
+        ) {
+            OverlayMessenger.show(this, "Date Bolt incomplete")
+            isCaptureInProgress = false
+            return
+        }
+
+        val api = ApiClient.retrofit.create(RideApi::class.java)
+
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                Log.d(
+                    TAG,
+                    "Bolt request -> pickup='${boltOffer.pickupAddress}', destination='${boltOffer.destinationAddress}', pickupKm=${boltOffer.pickupKm}, pickupMin=${boltOffer.pickupMinutes}, fare=${boltOffer.fareLei}"
+                )
+                val response = api.estimate(
+                    EstimateRequest(
+                        pickup_address = boltOffer.pickupAddress,
+                        destination_address = boltOffer.destinationAddress,
+                        driver_to_pickup_km = boltOffer.pickupKm,
+                        driver_to_pickup_min = boltOffer.pickupMinutes,
+                        fare_lei = boltOffer.fareLei
+                    )
+                )
+
+                withContext(Dispatchers.Main) {
+                    if (response.isSuccessful && response.body() != null) {
+                        val result = response.body()!!
+
+                        OverlayMessenger.show(
+                            this@ScreenCaptureService,
+                            """
+            BOLT • ${result.decision.uppercase()}
+            
+            ${result.lei_per_hour} lei/h
+            ${result.lei_per_km} lei/km
+            
+            ${result.total_km} km • ${result.total_min} min
+            """.trimIndent(),
+                            8000
+                        )
+                    } else {
+                        val errorText = response.errorBody()?.string().orEmpty()
+                        Log.e(TAG, "Bolt API error ${response.code()} - $errorText")
+
+                        OverlayMessenger.show(
+                            this@ScreenCaptureService,
+                            "Bolt API error: ${response.code()}",
+                            8000
+                        )
+                    }
+
+                    isCaptureInProgress = false
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Bolt API call failed", e)
+
+                withContext(Dispatchers.Main) {
+                    OverlayMessenger.show(
+                        this@ScreenCaptureService,
+                        "Bolt network error",
+                        8000
+                    )
+                    isCaptureInProgress = false
+                }
+            }
+        }
+    }
+
+    private fun handleUberOffer(rawText: String) {
+        val rideData = parseRideData(rawText)
+        val thresholds = ThresholdsRepository.load(this)
+        val score = RideProfitCalculator.evaluate(rideData, thresholds)
+
+        if (score == null) {
+            OverlayMessenger.show(this, "Date Uber incomplete")
+            isCaptureInProgress = false
+            return
+        }
+
+        OverlayMessenger.showRideScore(this, score, 8000)
+        isCaptureInProgress = false
     }
 
     private fun handleStopSession(): Int {
